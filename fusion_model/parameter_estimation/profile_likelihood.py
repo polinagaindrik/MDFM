@@ -70,6 +70,7 @@ import threading
 import multiprocessing as mp
 from contextlib import contextmanager
 
+import copy
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -166,6 +167,79 @@ def make_gaussian_neg2loglik(data_array, noise_model="absolute", maldi_n=None, n
         return MultinomialMaldiNeg2LogLik(count_data_points_noise(data_array, noise_model, maldi_n, ngs_dm, maldi_dm),
                                           is_deviance=(count_setting_on(ngs_dm), maldi_counts, False))
     return GaussianNeg2LogLik(count_data_points_noise(data_array, noise_model))
+
+
+class ScaledCountNeg2LogLik(MultinomialMaldiNeg2LogLik):
+    """
+    -2 log L with one free scale (dispersion) factor per data type, profiled out:
+        sum_k n_k log(SSR_k / n_k)
+    for ALL data types, the count data types (MALDI multinomial, NGS Dirichlet-multinomial) included: their SSR_k is the
+    deviance D_k, and D_k / n_k is the estimated dispersion phi_k (variance of the counts = phi_k x the variance of the
+    count model). For the plate counts SSR_k / n_k is the variance of the log residuals, as in GaussianNeg2LogLik.
+    Use it when the scatter of the count data is not known exactly (real data: picking bias, unidentified spectra,
+    biological variation, model error); MultinomialMaldiNeg2LogLik assumes phi = 1 (noise fixed by N and A).
+    In silico with the generating noise model the estimated phi_k = D_k / n_k should be close to 1 (scale_factors).
+    n_k: degrees of freedom of the data type (count_data_points_noise: species - 1 per composition for count data).
+    The residuals are still the deviance residuals of the count models (is_deviance, so the cost function computes
+    them with maldi_n / ngs_dm); only the aggregation differs. Profile likelihood / AIC: two (three) parameters more
+    than the known-noise likelihood, chi2 thresholds only asymptotic (quasi-likelihood).
+    """
+
+    def __call__(self, J_vect):
+        total = 0.
+        for J, n in zip(J_vect, self.n_data):
+            if n == 0:
+                continue
+            J = np.asarray(J, dtype=float)
+            if np.any(np.isinf(J)):
+                return PENALTY
+            total += n * np.log(max(np.nansum(J), 1e-300) / n)
+        return total
+
+    def scale_factors(self, J_vect):
+        """Estimated scale factor SSR_k / n_k per data type (order of J_vect), None where there are no data."""
+        return [float(np.nansum(np.asarray(J, dtype=float)) / n) if n > 0 else None
+                for J, n in zip(J_vect, self.n_data)]
+
+
+def make_scaled_neg2loglik(data_array, noise_model="absolute", maldi_n=None, ngs_dm=None, maldi_dm=None):
+    """ScaledCountNeg2LogLik from calibr_setup['data_array'], arguments as make_gaussian_neg2loglik (the count models
+    maldi_n / ngs_dm / maldi_dm define the deviance residuals; at least one of them must be set)."""
+    from .cost_function import count_data_points_noise
+    from .cost_function import count_setting_on
+    maldi_counts = count_setting_on(maldi_n) or count_setting_on(maldi_dm)
+    if not (maldi_counts or count_setting_on(ngs_dm)):
+        raise ValueError("make_scaled_neg2loglik needs a count model (maldi_n, maldi_dm or ngs_dm); without one use "
+                         "make_gaussian_neg2loglik, which already estimates one variance per data type")
+    return ScaledCountNeg2LogLik(count_data_points_noise(data_array, noise_model, maldi_n, ngs_dm, maldi_dm),
+                                 is_deviance=(count_setting_on(ngs_dm), maldi_counts, False))
+
+
+def scale_factors(param, calibr_setup):
+    """
+    Scale factors SSR_k / n_k per data type at param, as dict {ngs, maldi, platecount} (None without data), for any
+    aggregation with n_data (GaussianNeg2LogLik and its subclasses, also inside InhibitorObsNeg2LogLik). Count data types
+    (deviance): estimated dispersion, close to 1 when the count model holds; plate counts: variance of the log residuals.
+    Evaluated with the numpy cost function cost_withS (the residuals are recorded on the way).
+    """
+    from .cost_function import cost_withS
+    agg = calibr_setup['aggregation_func']
+    inner = getattr(agg, 'aggregation_func', agg)      # InhibitorObsNeg2LogLik wraps the data aggregation
+    if not hasattr(inner, 'n_data'):
+        raise ValueError(f"scale_factors needs an aggregation with n_data, got {type(inner).__name__}")
+    rec = {}
+
+    class _Recorder(type(agg)):
+        def __call__(self, J_vect):
+            rec['J'] = [np.asarray(J, dtype=float) for J in J_vect]
+            return super().__call__(J_vect)
+
+    recorder = copy.copy(agg)
+    recorder.__class__ = _Recorder
+    cost_withS(param, dict(calibr_setup, aggregation_func=recorder), None)
+    J = rec['J'][:len(inner.n_data)]                   # data types first, a measured inhibitor last
+    return {k: (float(np.nansum(j) / n) if n > 0 else None)
+            for k, j, n in zip(('ngs', 'maldi', 'platecount'), J, inner.n_data)}
 
 
 class GeometricMeanNeg2LogLik(GaussianNeg2LogLik):

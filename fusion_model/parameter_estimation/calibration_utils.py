@@ -124,13 +124,15 @@ def build_calibr_setup(path, add_name, n_cl, n_media, define_setup, objective="n
     """calibr_setup (incl. param_bnds and data_array) for a saved calibration.
     define_setup: function that adds the parameter bounds of this kind of data, e.g. fm.pest.define_calibr_setup_insilico
     objective: 'neg2logL'    GaussianNeg2LogLik: -2 log L, data types weighted by their number of points
+               'scaled'      ScaledCountNeg2LogLik: as 'neg2logL', but with one profiled scale factor also for the
+                             count data types (MALDI / NGS dispersion estimated instead of fixed by N and A)
                'geomean'     GeometricMeanNeg2LogLik: -2 log L version of the calibration cost
                              (same optimum as cost_sum_and_geometric_mean, equal weight per data type)
                'calibration' cost_sum_and_geometric_mean itself (scale='auto': linearized G_opt / N)
     exps: experiments of the calibration; None: all experiments of the saved plate count data frame. Experimental
           data frames can contain more experiments than were used in the calibration: then give exps, the data
           frames are reduced to them."""
-    if objective not in ("neg2logL", "geomean", "calibration"):
+    if objective not in ("neg2logL", "scaled", "geomean", "calibration"):
         raise ValueError(f"unknown objective {objective!r}")
     dfs, result, true_params = load_calibration(path, add_name)
     if exps is not None:  # the cost function takes the experiments from the columns of the data frames
@@ -168,6 +170,11 @@ def build_calibr_setup(path, add_name, n_cl, n_media, define_setup, objective="n
                                                                        calibr_setup["noise_model"],
                                                                        maldi_n=calibr_setup["maldi_n"],
                                                                        ngs_dm=calibr_setup["ngs_dm"])
+    elif objective == "scaled":
+        calibr_setup["aggregation_func"] = pl.make_scaled_neg2loglik(calibr_setup["data_array"],
+                                                                     calibr_setup["noise_model"],
+                                                                     maldi_n=calibr_setup["maldi_n"],
+                                                                     ngs_dm=calibr_setup["ngs_dm"])
     elif objective == "geomean":
         calibr_setup["aggregation_func"] = pl.make_geomean_neg2loglik(calibr_setup["data_array"],
                                                                       calibr_setup["noise_model"])

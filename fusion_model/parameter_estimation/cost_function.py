@@ -220,7 +220,10 @@ def dm_deviance_residuals(k, a, sat, c, xp=np, lgamma=gammaln):
 
 
 def dm_residuals(meas, model, n, conc):
-    """Deviance residuals of NGS proportions meas against the model proportions (NaN where meas is NaN)."""
+    """Deviance residuals of NGS proportions meas against the model proportions (NaN where meas is NaN).
+    conc = inf: the multinomial limit (multinomial_residuals), e.g. NGS without a known A and a profiled scale factor."""
+    if np.isinf(conc):
+        return multinomial_residuals(meas, model, n)
     k = multinomial_counts(meas, n)
     use = np.isfinite(k)
     k0 = np.where(use, k, 0.)

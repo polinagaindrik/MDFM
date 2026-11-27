@@ -131,8 +131,10 @@ class JaxCost:
         if self.ngs_dm is not None:
             self.masks[0] = np.isfinite(self.obs[0])
             self.ngs_k = np.where(self.masks[0], multinomial_counts(self.obs[0], self.ngs_dm[0]), 0.)
-            self.ngs_sat = dm_saturated(self.ngs_k, *self.ngs_dm)
-            self.ngs_c = _dm_rate(*self.ngs_dm)
+            self.ngs_multinomial = bool(np.isinf(self.ngs_dm[1]))   # A = inf: multinomial limit
+            if not self.ngs_multinomial:
+                self.ngs_sat = dm_saturated(self.ngs_k, *self.ngs_dm)
+                self.ngs_c = _dm_rate(*self.ngs_dm)
         self.platecount_max = np.nanmax(self.obs[2], axis=(0, 1))
         self.agg = _jax_aggregation(calibr_setup["aggregation_func"])
         self.penalty_w = float(calibr_setup.get("s_max_penalty") or 0.)
@@ -238,7 +240,9 @@ class JaxCost:
         for i, (obs, mod, mask, kind, scale) in enumerate(zip(self.obs, models, self.masks, self.kinds,
                                                               (1.0, 1.0, self.platecount_max))):
             obs_safe = np.where(mask, obs, 1.0)
-            if i == 0 and self.ngs_dm is not None:
+            if i == 0 and self.ngs_dm is not None and self.ngs_multinomial:
+                r = multinomial_deviance_residuals(self.ngs_k, jnp.where(mask, mod, 1.0) * self.ngs_dm[0], xp=jnp)
+            elif i == 0 and self.ngs_dm is not None:
                 r = dm_deviance_residuals(self.ngs_k, jnp.where(mask, mod, 1.0) * self.ngs_dm[1], self.ngs_sat, self.ngs_c,
                                           xp=jnp, lgamma=jax.scipy.special.gammaln)
             elif i == 1 and self.maldi_dm is not None:

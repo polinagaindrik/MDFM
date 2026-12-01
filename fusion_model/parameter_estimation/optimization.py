@@ -74,12 +74,54 @@ def die_with_parent():
         pass
 
 
+_CORE_LOCK = None   # open lock file of the core this worker holds (released when the process ends)
+
+
+def _pin_to_free_core():
+    """Pin this process to one CPU core that no other worker holds and return it (None if all are taken).
+    Cores are claimed with lock files /tmp/mdfm_cores_<uid>/core_<c>.lock (flock, released automatically when the
+    process ends), so workers of different runs on the same machine get different cores."""
+    global _CORE_LOCK
+    import fcntl
+    d = f'/tmp/mdfm_cores_{os.getuid()}'
+    try:
+        os.makedirs(d, exist_ok=True)
+        for c in sorted(os.sched_getaffinity(0)):
+            f = open(os.path.join(d, f'core_{c}.lock'), 'w')
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                f.close()
+                continue
+            os.sched_setaffinity(0, {c})
+            _CORE_LOCK = f
+            return c
+    except OSError:
+        pass
+    return None
+
+
 def jax_worker_init():
-    """Initializer of 'spawn' worker processes for the JAX backend: die with the parent, one thread
-    per process (the processes themselves run in parallel), no GPU memory preallocation."""
+    """Initializer of 'spawn' worker processes for the JAX backend: die with the parent, one core per process (the
+    processes themselves run in parallel), no GPU memory preallocation.
+    One core: the XLA CPU client of jax 0.12 ignores --xla_cpu_multi_thread_eigen and starts a thread pool of the size
+    of the visible cores (about 1.9 cores per worker, 170 threads), which oversubscribes the machine when every core
+    runs a worker. A worker pinned to one core is faster per Jacobian (0.28 vs 0.33 s, 4 species) and uses one core.
+    The worker is pinned to a free core (_pin_to_free_core) before JAX starts; if every core is taken, it is pinned to
+    one core only while the JAX client starts (one-thread pool) and may then run anywhere. MDFM_PIN_CORES=0: off."""
     die_with_parent()
     os.environ.setdefault('XLA_FLAGS', '--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1')
     os.environ.setdefault('XLA_PYTHON_CLIENT_PREALLOCATE', 'false')
+    if os.environ.get('MDFM_PIN_CORES', '1') == '0' or not hasattr(os, 'sched_setaffinity'):
+        return
+    if _pin_to_free_core() is None:
+        cores = os.sched_getaffinity(0)
+        os.sched_setaffinity(0, {min(cores)})
+        try:
+            import jax
+            jax.devices()   # CPU client with a one-thread pool
+        finally:
+            os.sched_setaffinity(0, cores)
 
 
 def _eval_init(cost_func, calibr_setup, jac_spasity):
@@ -252,6 +294,8 @@ class _StopCheck:
             return 'time limit reached'
         if self.stop_file and os.path.exists(self.stop_file):
             return f'stop file {self.stop_file} found'
+        if getattr(self, 'start_stop_file', None) and os.path.exists(self.start_stop_file):
+            return 'much slower than the finished starts (slow_factor)'
         return None
 
 
@@ -264,6 +308,11 @@ def _local_run(task):
     history = _LiveHistory(live_file, len(objective.param_init))
     backend = options.get('backend', 'numpy')
     stop_check = _StopCheck(options.get('max_minutes'), options.get('stop_file'))
+    run_dir = options.get('slow_dir')   # slow_factor: start time of this start for the watcher, its own stop file
+    if run_dir:
+        with open(os.path.join(run_dir, f'{r}.t0'), 'w') as fh:
+            fh.write(str(time.time()))
+        stop_check.start_stop_file = os.path.join(run_dir, f'{r}.stop')
     if options.get('method') == 'least_squares':
         from .least_squares_fit import least_squares_fit
         x_start = objective.full(z0)
@@ -348,7 +397,7 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
                        n_jobs=1, maxfun=None, method='L-BFGS-B', residual_func=None, log_scale='auto',
                        start_points=None, max_outer=8, fixed_values=None, backend='numpy',
                        checkpoint_func=None, max_minutes=None, stop_file='auto', n_agree=None, agree_rtol=1e-6,
-                       ls_tol=None):
+                       ls_tol=None, slow_factor=None):
     """
     L-BFGS-B minimization of cost_func starting from param_init (e.g. the result of
     differential_evolution) to reach the exact local optimum.
@@ -382,6 +431,11 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
                   run finishes normally with the best points so far; e.g. touch <history_file>.stop while it
                   runs. 'auto' (default): <history_file without .csv>.stop (None without history_file).
                   The file is removed at the beginning of the next run.
+    slow_factor : stop a start that runs longer than slow_factor times the median duration of the finished starts,
+                  once at least max(5, a third) of the starts have finished (it returns its best point; parallel runs
+                  only). None: the environment variable MDFM_SLOW_START_FACTOR (unset or 0: off). In the paper fits the
+                  best start never needed more than 1.8 times the median number of Jacobians, while the slowest start
+                  took 15 (4 species) to 28 (8 species) times the median time, so 5 stops only the tail.
     n_agree     : stop the remaining starts as soon as n_agree finished starts reach the best cost within
                   agree_rtol (relative); the starts still running are dropped (their histories are in
                   <history_file>_start<r>.csv). None: wait for all starts.
@@ -458,7 +512,13 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
         stop_file = f'{base}.stop' if history_file else None
     if stop_file and os.path.exists(stop_file):
         os.remove(stop_file)  # left over from an earlier run
-    options = dict(options, max_minutes=max_minutes, stop_file=stop_file)
+    if slow_factor is None:
+        slow_factor = float(os.environ.get('MDFM_SLOW_START_FACTOR', 0) or 0)
+    slow_dir = None
+    if slow_factor and len(starts) >= 6:
+        import tempfile
+        slow_dir = tempfile.mkdtemp(prefix='mdfm_starts_', dir=os.path.dirname(history_file) if history_file else None)
+    options = dict(options, max_minutes=max_minutes, stop_file=stop_file, slow_dir=slow_dir)
     if stop_file:
         print(f'To stop all starts (keeping their best points): touch {stop_file}', flush=True)
     tasks = [(r, objective, z0, bounds, options, print_every, grad_jobs, live(r)) for r, z0 in enumerate(starts)]
@@ -479,6 +539,7 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
         for res in it:
             results.append(res)
             r, z, c = res[0], res[1], res[2]
+            finished_at[r] = time.time()
             if c < best[0]:
                 best[:] = [c, r]
                 if checkpoint_func is not None:
@@ -491,6 +552,36 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
                     break
 
     n_proc = 1 if grad_jobs > 1 else min(n_jobs, len(tasks))
+    finished_at = {}   # start -> time its result arrived (slow_factor watcher)
+    watcher_done = None
+    if slow_dir and n_proc > 1:
+        import threading
+        watcher_done = threading.Event()
+
+        def _watch():
+            """Every 20 s: once enough starts have finished, stop the running ones that exceed slow_factor times the
+            median duration of the finished starts."""
+            stopped = set()
+            while not watcher_done.wait(20.):
+                t0 = {}
+                for f in os.listdir(slow_dir):
+                    if f.endswith('.t0'):
+                        try:
+                            t0[int(f[:-3])] = float(open(os.path.join(slow_dir, f)).read())
+                        except (OSError, ValueError):
+                            pass
+                done = [finished_at[r] - t0[r] for r in list(finished_at) if r in t0]
+                if len(done) < max(5, len(tasks) // 3):
+                    continue
+                limit = slow_factor * float(np.median(done))
+                now = time.time()
+                for r, t in t0.items():
+                    if r not in finished_at and r not in stopped and now - t > limit:
+                        open(os.path.join(slow_dir, f'{r}.stop'), 'w').close()
+                        stopped.add(r)
+                        print(f'  [start {r}] running {(now - t) / 60.:.1f} min > {slow_factor:g} x median of the '
+                              f'finished starts ({np.median(done) / 60.:.1f} min): stopped, best point kept', flush=True)
+        threading.Thread(target=_watch, daemon=True).start()
     if n_proc > 1:
         print(f'Running {len(tasks)} local optimizations in {n_proc} parallel processes', flush=True)
         if backend == 'jax':  # JAX does not survive fork: fresh single-threaded processes
@@ -505,6 +596,11 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
             print(f'Running {len(tasks)} local optimization(s) one after another, each with a parallel '
                   f'gradient in {grad_jobs} processes', flush=True)
         _collect(_local_run(t) for t in tasks)
+    if watcher_done is not None:
+        watcher_done.set()
+    if slow_dir:
+        import shutil
+        shutil.rmtree(slow_dir, ignore_errors=True)
     results.sort(key=lambda res: res[0])
 
     def _write_history(fname, history):

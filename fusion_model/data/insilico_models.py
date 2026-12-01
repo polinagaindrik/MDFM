@@ -154,7 +154,7 @@ def prepare_insilico_data(insilico_model, n_cl, temps, ntr, S_matrix_setup, para
     if platecount_log10_sd is not None:
         extra['platecount_log10_sd'] = float(platecount_log10_sd)
     if ngs_dm is not None:
-        extra['ngs_dm'] = (int(ngs_dm[0]), float(ngs_dm[1]))
+        extra['ngs_dm'] = (ngs_dm[0] if isinstance(ngs_dm[0], dict) else int(ngs_dm[0]), float(ngs_dm[1]))  # dict: depth per sample (data_generation.ngs_depth_for)
     data = insilico_model(n_cl, temps, ntr, S_matrix_setup, param_ode=param_ode, path=path, inhib=inhib, noise=noise, rel_noise=rel_noise, x10=x10, add_name=add_name, **extra)
     dfs = data[:-1]
     (df_platecount, df_maldi, df_ngs) = dfs

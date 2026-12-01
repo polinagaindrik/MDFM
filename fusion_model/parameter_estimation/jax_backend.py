@@ -130,7 +130,7 @@ class JaxCost:
         self.ngs_dm = ngs_dm_of(calibr_setup)
         if self.ngs_dm is not None:
             self.masks[0] = np.isfinite(self.obs[0])
-            self.ngs_k = np.where(self.masks[0], multinomial_counts(self.obs[0], self.ngs_dm[0]), 0.)
+            self.ngs_k = np.where(self.masks[0], multinomial_counts(self.obs[0], self.ngs_dm[0], exact=False), 0.)  # NGS: quasi-counts allowed (common N)
             self.ngs_multinomial = bool(np.isinf(self.ngs_dm[1]))   # A = inf: multinomial limit
             if not self.ngs_multinomial:
                 self.ngs_sat = dm_saturated(self.ngs_k, *self.ngs_dm)

@@ -56,7 +56,8 @@ def insilico_traj_dataframe(t, n, param, x0, const, create_df_func, bact_name, n
     ~ Multinomial(N, p), proportions = counts / N (rare species are often missed, as in real MALDI data).
     platecount_log10_sd: None: plate counts with Gaussian noise (rel_noise * y + noise); value sigma: Gaussian
     noise on log10 of the plate counts, log10(y_meas) = log10(y) + N(0, sigma^2) (e.g. 0.1 or 0.3 log10 units).
-    ngs_dm: None: NGS proportions with Gaussian noise (rel_noise * p + noise); (N, A): NGS as N reads per sample,
+    ngs_dm: None: NGS proportions with Gaussian noise (rel_noise * p + noise); (N, A): NGS as N reads per sample
+    (N a number, or {'pool': [...], 'seed': s} for one depth per sample drawn from the pool, see ngs_depth_for),
     species counts ~ Dirichlet-multinomial(N, A p), proportions = counts / N; A = concentration, smaller A = larger
     overdispersion, Var(counts / N) = p (1 - p) (N + A) / (N (1 + A))."""
     if obs_func is None:
@@ -85,14 +86,29 @@ def insilico_traj_dataframe(t, n, param, x0, const, create_df_func, bact_name, n
             stds = observables * np.log(10.) * platecount_log10_sd  # in counts (error bars), from sigma on the log10 scale
             observables = observables * 10**np.random.normal(0., platecount_log10_sd, size=np.shape(observables))
         elif obs_func == mdl.observable_NGS and ngs_dm is not None:
-            depth, conc = int(ngs_dm[0]), float(ngs_dm[1])
+            conc = float(ngs_dm[1])
             p = np.nan_to_num(observables)  # (species, times), proportions per time
+            depth = np.array([ngs_depth_for(ngs_dm[0], name_part[0], tk) for tk in t], dtype=float)  # reads per sample
+            spec = ngs_dm[0] if isinstance(ngs_dm[0], dict) else None
+            if spec is not None:   # depth per sample: first the draws of the reference depth on the global stream
+                # (discarded), so that all later draws (plate counts, MALDI of the next trajectories) are the same as
+                # with the fixed depth spec['ref']; the NGS counts themselves come from a stream of their own
+                for k in range(p.shape[1]):
+                    present = p[:, k] > 0
+                    if present.any():
+                        shares = np.random.standard_gamma(conc * p[present, k] / p[present, k].sum())
+                        np.random.multinomial(int(spec['ref']), shares / shares.sum())
+                rng = np.random.default_rng([int(spec['seed']), int(str(name_part[0]).lstrip('V')), 7])
             counts = np.zeros_like(p)
             for k in range(p.shape[1]):
                 present = p[:, k] > 0
                 if present.any():
-                    shares = np.random.standard_gamma(conc * p[present, k] / p[present, k].sum())  # Dirichlet draw
-                    counts[present, k] = np.random.multinomial(depth, shares / shares.sum())
+                    if spec is None:
+                        shares = np.random.standard_gamma(conc * p[present, k] / p[present, k].sum())  # Dirichlet draw
+                        counts[present, k] = np.random.multinomial(int(depth[k]), shares / shares.sum())
+                    else:
+                        shares = rng.standard_gamma(conc * p[present, k] / p[present, k].sum())
+                        counts[present, k] = rng.multinomial(int(depth[k]), shares / shares.sum())
             stds = np.sqrt(p * (1 - p) * (depth + conc) / (depth * (1 + conc)))
             observables = counts / depth
         elif obs_func != mdl.observable_x:
@@ -102,6 +118,20 @@ def insilico_traj_dataframe(t, n, param, x0, const, create_df_func, bact_name, n
             stds = 0.
         observables[observables<0.00] = 0
     return create_df_func(t, observables, name_part, bact_name, stds=stds, media=const[2])
+
+
+def ngs_depth_for(spec, exp, day):
+    """Reads of the NGS sample of experiment exp ('V01') on day `day` for a depth setting spec: a number (all samples
+    the same depth) or {'pool': [depths], 'seed': s}: one depth drawn from the pool per sample, fixed by (s, experiment,
+    day) and drawn from its own random stream, so the global noise stream (plate counts, MALDI, NGS sampling) is the
+    same as with a fixed depth. With a pool, spec['ref'] is that fixed reference depth (e.g. 56000): its draws are
+    made and discarded on the global stream, so plate counts and MALDI equal those of the fixed-depth data. The fit
+    gets the same depths from this function (one N per composition)."""
+    if not isinstance(spec, dict):
+        return int(spec)
+    key = [int(spec['seed']), int(str(exp).lstrip('V')), int(round(float(day) * 1000))]
+    pool = spec['pool']
+    return int(pool[np.random.default_rng(key).integers(len(pool))])
 
 
 # The list of possible combinations of parameter combinations, 1D array of probabilities

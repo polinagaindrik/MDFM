@@ -119,10 +119,13 @@ def ngs_dm_of(calibr_setup):
     return _counts_per_composition(dm[0]), float(dm[1])
 
 
-def multinomial_counts(meas, n):
+def multinomial_counts(meas, n, exact=True):
     """Counts n * meas of proportions (NaN stays NaN); error if they are not whole numbers, i.e. if the data do
-    not come from n identified colonies per plate (MALDI) or n reads per sample (NGS)."""
+    not come from n identified colonies per plate (MALDI) or n reads per sample (NGS). exact=False: no check (NGS:
+    quasi-counts with one common N for samples of different depth; the deviance is defined for non-integer k)."""
     k = np.asarray(meas, dtype=float) * n
+    if not exact:
+        return k
     if np.nanmax(np.abs(k - np.round(k)), initial=0.) > 1e-6:
         what = n if np.ndim(n) == 0 else 'N (one per composition)'
         raise ValueError(f'proportions are not multiples of 1/{what}: the data do not have these counts per composition')
@@ -144,9 +147,10 @@ def multinomial_deviance_residuals(k, mu, xp=np):
     return xp.where(near, series, xp.sign(k - mu) * xp.sqrt(d))
 
 
-def multinomial_residuals(meas, model, n):
-    """Deviance residuals of MALDI proportions meas against the model proportions (NaN where meas is NaN)."""
-    k = multinomial_counts(meas, n)
+def multinomial_residuals(meas, model, n, exact=True):
+    """Deviance residuals of MALDI proportions meas against the model proportions (NaN where meas is NaN);
+    exact as in multinomial_counts."""
+    k = multinomial_counts(meas, n, exact)
     use = np.isfinite(k)
     r = multinomial_deviance_residuals(np.where(use, k, 0.), np.where(use, np.asarray(model, dtype=float), 1.) * n)
     return np.where(use, r, np.nan)
@@ -219,12 +223,13 @@ def dm_deviance_residuals(k, a, sat, c, xp=np, lgamma=gammaln):
     return xp.where(near, series, xp.sign(a_star - a) * xp.sqrt(d))
 
 
-def dm_residuals(meas, model, n, conc):
+def dm_residuals(meas, model, n, conc, exact=True):
     """Deviance residuals of NGS proportions meas against the model proportions (NaN where meas is NaN).
-    conc = inf: the multinomial limit (multinomial_residuals), e.g. NGS without a known A and a profiled scale factor."""
+    conc = inf: the multinomial limit (multinomial_residuals), e.g. NGS without a known A and a profiled scale factor.
+    exact as in multinomial_counts (False for NGS: a common N for samples of different depth gives quasi-counts)."""
     if np.isinf(conc):
-        return multinomial_residuals(meas, model, n)
-    k = multinomial_counts(meas, n)
+        return multinomial_residuals(meas, model, n, exact)
+    k = multinomial_counts(meas, n, exact)
     use = np.isfinite(k)
     k0 = np.where(use, k, 0.)
     n_key = n if np.ndim(n) == 0 else (np.ascontiguousarray(n, dtype=float).tobytes(), np.shape(n))
@@ -563,7 +568,7 @@ def sq_diff_oneexp(calibr_setup, exp, i, n_cl, x0, param_ode, s_x, platecount_ma
             q = dm_residuals(obs_maldi_meas[i], obs_maldi, *dm_maldi)**2
             sq[1] = np.where(np.isfinite(obs_maldi_meas[i]), np.nan_to_num(q, nan=np.inf, posinf=np.inf), 0.)
         if dm_ngs is not None:
-            q = dm_residuals(obs_ngs_meas[i], obs_ngs, *dm_ngs)**2
+            q = dm_residuals(obs_ngs_meas[i], obs_ngs, *dm_ngs, exact=False)**2
             sq[0] = np.where(np.isfinite(obs_ngs_meas[i]), np.nan_to_num(q, nan=np.inf, posinf=np.inf), 0.)
         return tuple(sq)
     ll_ngs0 = (obs_ngs_meas[i] - obs_ngs)**2
@@ -646,7 +651,7 @@ def residuals_withS(param, calibr_setup, jac_spasity=None):
             r = dm_residuals(obs, mdl_obs, *dm_maldi)
         elif dm_ngs is not None and mdl_obs is m_ngs:
             mask = np.isfinite(obs)
-            r = dm_residuals(obs, mdl_obs, *dm_ngs)
+            r = dm_residuals(obs, mdl_obs, *dm_ngs, exact=False)
         elif relative:
             mask = relative_mask(obs, kind)
             r = relative_residuals(obs, mdl_obs, kind)

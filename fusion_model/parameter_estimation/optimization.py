@@ -308,6 +308,22 @@ def _local_run(task):
     history = _LiveHistory(live_file, len(objective.param_init))
     backend = options.get('backend', 'numpy')
     stop_check = _StopCheck(options.get('max_minutes'), options.get('stop_file'))
+    t_start = time.time()
+    stopped = ['']   # reason if the start was stopped early (timing file)
+
+    def _timing(n_iter, n_eval, cost, ok):
+        """One line per finished start in options['timing_file'] (appended; small writes, atomic)."""
+        tf = options.get('timing_file')
+        if not tf:
+            return
+        t_end = time.time()
+        line = (f'{r},{t_start:.1f},{t_end:.1f},{(t_end - t_start) / 60.:.3f},{n_iter},{n_eval},{cost:.10g},'
+                f'{bool(ok)},"{stopped[0]}"\n')
+        try:
+            with open(tf, 'a') as fh:
+                fh.write(line)
+        except OSError:
+            pass
     run_dir = options.get('slow_dir')   # slow_factor: start time of this start for the watcher, its own stop file
     if run_dir:
         with open(os.path.join(run_dir, f'{r}.t0'), 'w') as fh:
@@ -323,6 +339,7 @@ def _local_run(task):
             max_outer=options.get('max_outer', 8), label=f'[start {r}]', print_every=print_every,
             history=history, backend=backend, stop_check=stop_check, **(options.get('ls_tol') or {}))
         print(f'  [start {r}] cost = {c:.10g}, Jacobians = {njev}, success = {ok} (least_squares)', flush=True)
+        _timing(njev, '', float(c), ok)
         return r, np.array(x)[objective.free], float(c), bool(ok), list(history)
 
     def callback(intermediate_result):
@@ -330,12 +347,13 @@ def _local_run(task):
         history.append((objective.full(intermediate_result.x), float(intermediate_result.fun)))
         reason = stop_check()
         if reason:
+            stopped[0] = reason
             print(f'  [start {r}] stopped ({reason}), cost = {intermediate_result.fun:.10g}', flush=True)
             raise StopIteration  # minimize returns the current point
         if print_every and len(history) % print_every == 0:
             print(f'  [start {r}] iteration {len(history)}: cost = {intermediate_result.fun:.10g}', flush=True)
 
-    lbfgs_options = {k: v for k, v in options.items() if k not in ('backend', 'max_minutes', 'stop_file')}
+    lbfgs_options = {k: v for k, v in options.items() if k not in ('backend', 'max_minutes', 'stop_file', 'timing_file')}
     if backend == 'jax':  # exact gradient by automatic differentiation
         from .jax_backend import jax_cost_for
         jc = jax_cost_for(objective.calibr_setup)
@@ -355,6 +373,7 @@ def _local_run(task):
         res = minimize(objective, z0, method='L-BFGS-B', bounds=bounds, callback=callback, options=lbfgs_options)
     print(f'  [start {r}] cost = {res.fun:.10g}, iterations = {res.nit}, success = {res.success} ({res.message})',
           flush=True)
+    _timing(res.nit, res.nfev, float(res.fun), res.success)
     return r, np.array(res.x), float(res.fun), bool(res.success), list(history)
 
 
@@ -518,7 +537,12 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
     if slow_factor and len(starts) >= 6:
         import tempfile
         slow_dir = tempfile.mkdtemp(prefix='mdfm_starts_', dir=os.path.dirname(history_file) if history_file else None)
-    options = dict(options, max_minutes=max_minutes, stop_file=stop_file, slow_dir=slow_dir)
+    timing_file = f'{base}_timing.csv' if history_file else None
+    if timing_file:
+        with open(timing_file, 'w') as fh:
+            fh.write('start,t_start,t_end,minutes,iterations,cost_evals,cost,success,stopped\n')
+    t_run0 = time.time()
+    options = dict(options, max_minutes=max_minutes, stop_file=stop_file, slow_dir=slow_dir, timing_file=timing_file)
     if stop_file:
         print(f'To stop all starts (keeping their best points): touch {stop_file}', flush=True)
     tasks = [(r, objective, z0, bounds, options, print_every, grad_jobs, live(r)) for r, z0 in enumerate(starts)]
@@ -602,6 +626,27 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
         import shutil
         shutil.rmtree(slow_dir, ignore_errors=True)
     results.sort(key=lambda res: res[0])
+    if timing_file:   # run summary next to the per-start lines
+        try:
+            import pandas as pd
+            st = pd.read_csv(timing_file)
+            m = st['minutes'].to_numpy(float)
+            summary = {'wall_minutes': (time.time() - t_run0) / 60., 'n_starts': len(tasks),
+                       'n_finished': len(results), 'n_processes': int(n_proc), 'n_free': int(len(free)),
+                       'backend': backend, 'method': method, 'slow_factor': slow_factor,
+                       'n_stopped': int((st['stopped'].fillna('') != '').sum()),
+                       'start_minutes_median': float(np.median(m)) if len(m) else None,
+                       'start_minutes_max': float(m.max()) if len(m) else None,
+                       'start_minutes_sum': float(m.sum()),
+                       'iterations_median': float(np.median(st['iterations'])) if len(m) else None,
+                       'cpu_count': os.cpu_count(), 'finished': time.strftime('%Y-%m-%d %H:%M:%S')}
+            with open(f'{base}_timing.json', 'w') as fh:
+                json.dump(summary, fh, indent=1)
+            print(f"Run time: {summary['wall_minutes']:.1f} min wall clock, {len(tasks)} starts in {n_proc} "
+                  f"processes, median start {summary['start_minutes_median']:.1f} min, "
+                  f"{summary['n_stopped']} stopped early", flush=True)
+        except Exception as e:   # timing must never break a fit
+            print(f'Run time summary not written: {e}', flush=True)
 
     def _write_history(fname, history):
         """Write a local optimization run's parameter and cost history to CSV."""

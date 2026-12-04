@@ -317,8 +317,11 @@ def _local_run(task):
         if not tf:
             return
         t_end = time.time()
+        from ..tools.run_info import process_info
+        pi = process_info()   # worker: pid, cores it may run on (pinned: one), threads
+        aff = ';'.join(str(c) for c in (pi['cpu_affinity'] or []))
         line = (f'{r},{t_start:.1f},{t_end:.1f},{(t_end - t_start) / 60.:.3f},{n_iter},{n_eval},{cost:.10g},'
-                f'{bool(ok)},"{stopped[0]}"\n')
+                f'{bool(ok)},"{stopped[0]}",{pi["pid"]},"{aff}",{pi["n_threads"]}\n')
         try:
             with open(tf, 'a') as fh:
                 fh.write(line)
@@ -540,7 +543,7 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
     timing_file = f'{base}_timing.csv' if history_file else None
     if timing_file:
         with open(timing_file, 'w') as fh:
-            fh.write('start,t_start,t_end,minutes,iterations,cost_evals,cost,success,stopped\n')
+            fh.write('start,t_start,t_end,minutes,iterations,cost_evals,cost,success,stopped,pid,cpu_affinity,n_threads\n')
     t_run0 = time.time()
     options = dict(options, max_minutes=max_minutes, stop_file=stop_file, slow_dir=slow_dir, timing_file=timing_file)
     if stop_file:
@@ -640,6 +643,14 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
                        'start_minutes_sum': float(m.sum()),
                        'iterations_median': float(np.median(st['iterations'])) if len(m) else None,
                        'cpu_count': os.cpu_count(), 'finished': time.strftime('%Y-%m-%d %H:%M:%S')}
+            if 'pid' in st:   # workers: distinct processes and cores used, threads per worker
+                summary['n_worker_processes'] = int(st['pid'].nunique())
+                cores = sorted({int(c) for a in st['cpu_affinity'].dropna().astype(str) for c in a.split(';') if c})
+                summary['worker_cores'] = cores
+                summary['worker_pinned'] = bool(st['cpu_affinity'].dropna().astype(str).str.count(';').max() == 0)
+                summary['worker_threads_median'] = float(st['n_threads'].median())
+            from ..tools.run_info import run_info
+            summary['run_info'] = run_info()   # machine, thread settings, JAX devices / GPU, versions, command
             with open(f'{base}_timing.json', 'w') as fh:
                 json.dump(summary, fh, indent=1)
             print(f"Run time: {summary['wall_minutes']:.1f} min wall clock, {len(tasks)} starts in {n_proc} "

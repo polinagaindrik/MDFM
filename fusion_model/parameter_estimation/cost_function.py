@@ -268,6 +268,33 @@ def dm_concentration_mle(k, p, n, bounds=(1e-1, 1e7)):
     return float(10.**r.x), float(r.fun)
 
 
+def dm_concentration_pearson(k, p, n, p_min=1e-12):
+    """Moment (Pearson) estimate of the Dirichlet-multinomial concentration A from counts k (species on axis -2, NaN: not
+    measured), model proportions p and totals n (as dm_neg2loglik), e.g. after a fit with the multinomial and a common N.
+    Per composition c with D_c categories (p > 0) and N_c counts, X_c = sum_j (k_j/N_c - p_j)^2 / p_j has the expectation
+    (D_c - 1)(1 + A/N_c)/(1 + A) under the Dirichlet-multinomial; matching the sums over all compositions,
+    X = sum_c X_c, S1 = sum_c (D_c - 1), S2 = sum_c (D_c - 1)/N_c, gives A = (S1 - X)/(X - S2). Uses the real counts
+    N_c of each composition (also if the fit used a common N). Proportions below p_min are set to p_min (a rare species
+    with counts would otherwise dominate). Returns (A, phi) with phi = X/S1 (mean scatter on the share scale, (1 + A/N)/(1 + A)); A = inf if the scatter
+    is not larger than counting noise (X <= S2)."""
+    k = np.asarray(k, dtype=float)
+    use = np.isfinite(k)
+    p = np.asarray(p, dtype=float)
+    cat = use & (p > 0)
+    n_comp = np.broadcast_to(np.asarray(n, dtype=float), k.shape[:-2] + (1,) + k.shape[-1:])[..., 0, :]
+    measured = cat.any(axis=-2) & np.isfinite(n_comp) & (n_comp > 0)
+    n_safe = np.where(measured, n_comp, 1.)
+    share = np.where(cat, k, 0.) / n_safe[..., None, :]
+    pc = np.maximum(np.where(cat, p, 1.), p_min)
+    x_c = np.sum(np.where(cat, (share - np.where(cat, p, 0.))**2 / pc, 0.), axis=-2)
+    d_c = np.sum(cat, axis=-2) - 1.
+    X = float(np.sum(np.where(measured, x_c, 0.)))
+    S1 = float(np.sum(np.where(measured, d_c, 0.)))
+    S2 = float(np.sum(np.where(measured, d_c / n_safe, 0.)))
+    a = (S1 - X) / (X - S2) if X > S2 else np.inf
+    return float(a), X / S1 if S1 > 0 else np.nan
+
+
 def relative_mask(meas, kind):
     """Data entries used by the relative noise model (depends only on the data).
     kind: 'counts' (plate counts) or 'composition' (MALDI, NGS; species on axis -2)."""

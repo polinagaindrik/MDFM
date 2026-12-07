@@ -307,7 +307,10 @@ def plot_opt_res_ngs(df_ngs0, days_model, obs_model, exp, std=None, path='', add
     for k, (o_n, o_meas, bact) in enumerate(zip(np.array(obs_model), np.array(obs_meas).T, df_ngs0.T.columns)):
         err = relnoise*o_meas if std is None else std
         if std is None and ngs_dm is not None:
-            err = np.sqrt(o_meas * (1 - o_meas) * (ngs_dm[0] + ngs_dm[1]) / (ngs_dm[0] * (1 + ngs_dm[1])))
+            n_r, a = np.asarray(ngs_dm[0], dtype=float), float(ngs_dm[1])
+            # Dirichlet-multinomial variance factor (N + A) / (N (1 + A)); A = inf (multinomial fit): 1 / N
+            fac = 1. / n_r if np.isinf(a) else (n_r + a) / (n_r * (1 + a))
+            err = np.sqrt(o_meas * (1 - o_meas) * fac)
         elif std is None and relnoise_of_model:
             err = relnoise*np.interp(days_meas, days_model, o_n)
         if clrs is not None:
@@ -325,7 +328,7 @@ def plot_opt_res_ngs(df_ngs0, days_model, obs_model, exp, std=None, path='', add
     #fig, ax = plt_templ.set_labels(fig, ax, 'Tag', r'$T \mathbf{x   } / \lVert T \mathbf{x} \rVert$')
     #ax.set_ylim(-0.05, 1.05)
     if plt_templ.paper_style['tight']:   # no headroom for a legend
-        top = max(tops)
+        top = float(np.nanmax(tops)) if np.isfinite(tops).any() else 1.   # NaN-free upper limit
         ax.set_ylim(-0.025*top, top*1.04)
         plt_templ.tight_xlim(ax, days_meas, len(obs_model))
     else:

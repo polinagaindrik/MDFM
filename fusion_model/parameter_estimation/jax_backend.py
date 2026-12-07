@@ -63,9 +63,11 @@ def _jax_aggregation(agg):
             return sum(s / sg ** 2 for s, nk, sg in zip(ssr, n, sig) if nk > 0)
     elif name == "ScaledCountNeg2LogLik":     # one profiled scale factor per data type, count data included
         n = [float(v) for v in agg.n_data]
+        fixed = list(getattr(agg, "fixed_scale", [False] * len(n)))   # scale fixed at 1: deviance as -2 log L
 
         def f(ssr):
-            return sum(nk * jnp.log(jnp.maximum(s, 1e-300) / nk) for s, nk in zip(ssr, n) if nk > 0)
+            return sum(s if fx else nk * jnp.log(jnp.maximum(s, 1e-300) / nk)
+                       for s, nk, fx in zip(ssr, n, fixed) if nk > 0)
     elif name == "MultinomialMaldiNeg2LogLik":
         n = [float(v) for v in agg.n_data]
         dev = list(agg.is_deviance)
@@ -124,17 +126,12 @@ class JaxCost:
         if self.maldi_dm is not None:
             self.masks[1] = np.isfinite(self.obs[1])
             self.maldi_k = np.where(self.masks[1], multinomial_counts(self.obs[1], self.maldi_dm[0]), 0.)
-            self.maldi_sat = dm_saturated(self.maldi_k, *self.maldi_dm)
-            self.maldi_c = _dm_rate(*self.maldi_dm)
         # NGS with the Dirichlet-multinomial likelihood: all measured entries incl. zeros (undetected species)
         self.ngs_dm = ngs_dm_of(calibr_setup)
         if self.ngs_dm is not None:
             self.masks[0] = np.isfinite(self.obs[0])
             self.ngs_k = np.where(self.masks[0], multinomial_counts(self.obs[0], self.ngs_dm[0], exact=False), 0.)  # NGS: quasi-counts allowed (common N)
             self.ngs_multinomial = bool(np.isinf(self.ngs_dm[1]))   # A = inf: multinomial limit
-            if not self.ngs_multinomial:
-                self.ngs_sat = dm_saturated(self.ngs_k, *self.ngs_dm)
-                self.ngs_c = _dm_rate(*self.ngs_dm)
         self.platecount_max = np.nanmax(self.obs[2], axis=(0, 1))
         self.agg = _jax_aggregation(calibr_setup["aggregation_func"])
         self.penalty_w = float(calibr_setup.get("s_max_penalty") or 0.)
@@ -162,15 +159,21 @@ class JaxCost:
         s_fixed = calibr_setup.get("s_x")
         self.s_fixed = None if s_fixed is None else np.ravel(np.asarray(s_fixed, dtype=float))
 
+        # Dirichlet-multinomial concentrations A (NGS) and A_M (MALDI): runtime inputs of the compiled functions
+        # (self._nu), so that a new A (estimated A, set_concentration) needs no recompilation
+        self._nu = {}
+        self.set_concentration(ngs=None if self.ngs_dm is None or self.ngs_multinomial else self.ngs_dm[1],
+                               maldi=None if self.maldi_dm is None else self.maldi_dm[1])
         self._cost = jax.jit(self._cost_fn)
         self._vg = jax.jit(jax.value_and_grad(self._cost_fn))
-        self._res = jax.jit(lambda p: self._residuals_fn(p, adjoint="reverse"))
+        self._res = jax.jit(lambda p, nu: self._residuals_fn(p, "reverse", nu))
+        self._models = jax.jit(lambda p: self._observables(p, "reverse"))
         # free ODE parameters; explicit end, because param_bnds has no S entries when S is fixed (cost_direct)
         bnds_ode = np.array(calibr_setup["param_bnds"], dtype=float)[n_x0:self.n_without_S]
         self.ode_free = np.where(bnds_ode[:, 1] > bnds_ode[:, 0])[0]
         self._jac = jax.jit(self._structured_jacobian if structured_jacobian
-                            else jax.jacfwd(lambda p: self._residual_vector(p, adjoint="forward")))
-        self._res_vec = jax.jit(lambda p: self._residual_vector(p, adjoint="forward"))
+                            else jax.jacfwd(lambda p, nu: self._residual_vector(p, "forward", nu)))
+        self._res_vec = jax.jit(lambda p, nu: self._residual_vector(p, "forward", nu))
 
     # --- model -------------------------------------------------------------
     def _rhs(self, t, y, args):
@@ -232,10 +235,10 @@ class JaxCost:
         return m_ngs, m_maldi, m_platecount
 
     # --- residuals ---------------------------------------------------------
-    def _residual_groups(self, p, adjoint):
-        return self._groups_of_models(self._observables(p, adjoint))
+    def _residual_groups(self, p, adjoint, nu):
+        return self._groups_of_models(self._observables(p, adjoint), nu)
 
-    def _groups_of_models(self, models):
+    def _groups_of_models(self, models, nu):
         out = []
         for i, (obs, mod, mask, kind, scale) in enumerate(zip(self.obs, models, self.masks, self.kinds,
                                                               (1.0, 1.0, self.platecount_max))):
@@ -243,11 +246,11 @@ class JaxCost:
             if i == 0 and self.ngs_dm is not None and self.ngs_multinomial:
                 r = multinomial_deviance_residuals(self.ngs_k, jnp.where(mask, mod, 1.0) * self.ngs_dm[0], xp=jnp)
             elif i == 0 and self.ngs_dm is not None:
-                r = dm_deviance_residuals(self.ngs_k, jnp.where(mask, mod, 1.0) * self.ngs_dm[1], self.ngs_sat, self.ngs_c,
+                r = dm_deviance_residuals(self.ngs_k, jnp.where(mask, mod, 1.0) * nu["ngs_A"], nu["ngs_sat"], nu["ngs_c"],
                                           xp=jnp, lgamma=jax.scipy.special.gammaln)
             elif i == 1 and self.maldi_dm is not None:
-                r = dm_deviance_residuals(self.maldi_k, jnp.where(mask, mod, 1.0) * self.maldi_dm[1], self.maldi_sat,
-                                          self.maldi_c, xp=jnp, lgamma=jax.scipy.special.gammaln)
+                r = dm_deviance_residuals(self.maldi_k, jnp.where(mask, mod, 1.0) * nu["maldi_A"], nu["maldi_sat"],
+                                          nu["maldi_c"], xp=jnp, lgamma=jax.scipy.special.gammaln)
             elif i == 1 and self.maldi_n is not None:
                 r = multinomial_deviance_residuals(self.maldi_k, jnp.where(mask, mod, 1.0) * self.maldi_n, xp=jnp)
             elif self.noise_model == "relative":
@@ -277,18 +280,18 @@ class JaxCost:
         s_x = p[-self.n_cl * self.n_media:]
         return jnp.max(s_x) - 1.0
 
-    def _residuals_fn(self, p, adjoint):
-        groups = self._residual_groups(p, adjoint)
+    def _residuals_fn(self, p, adjoint, nu):
+        groups = self._residual_groups(p, adjoint, nu)
         if self.I_obs is not None:
             groups = groups + [self._inhibitor_residual(p, adjoint)]
         if self.penalty_w:
             groups = groups + [jnp.atleast_1d(self._penalty_residual(p))]
         return groups
 
-    def _residual_vector(self, p, adjoint):
-        return jnp.concatenate(self._residuals_fn(p, adjoint))
+    def _residual_vector(self, p, adjoint, nu):
+        return jnp.concatenate(self._residuals_fn(p, adjoint, nu))
 
-    def _structured_jacobian(self, p):
+    def _structured_jacobian(self, p, nu):
         """d residual_vector / d p: ODE sensitivities per experiment, then the chain rule through the observables."""
         if self.I_obs is not None:
             raise NotImplementedError("structured_jacobian does not support a measured inhibitor (inhibitor_obs)")
@@ -308,7 +311,7 @@ class JaxCost:
         s_flat = p[-n * m:]
 
         def res(c, s):
-            groups = self._groups_of_models(self._observables_of_counts(c, s.reshape(m, n)))
+            groups = self._groups_of_models(self._observables_of_counts(c, s.reshape(m, n)), nu)
             if self.penalty_w:
                 groups = groups + [jnp.atleast_1d(jnp.max(s) - 1.0)]
             return jnp.concatenate(groups)
@@ -323,8 +326,8 @@ class JaxCost:
         return (jnp.zeros((r.size, p.size)).at[:, :n_x0].set(j_x0).at[:, n_x0 + idx].set(j_ode)
                 .at[:, p.size - s_flat.size:].set(j_s))
 
-    def _cost_fn(self, p):
-        groups = self._residual_groups(p, "reverse")
+    def _cost_fn(self, p, nu):
+        groups = self._residual_groups(p, "reverse", nu)
         if self.I_obs is not None:
             groups = groups + [self._inhibitor_residual(p, "reverse")]
         c = self.agg([jnp.sum(r ** 2) for r in groups])
@@ -346,12 +349,12 @@ class JaxCost:
         return jnp.asarray(p), len(p)
 
     def cost(self, p):
-        c = float(self._cost(self._full(p)[0]))
+        c = float(self._cost(self._full(p)[0], self._nu_jax))
         return c if np.isfinite(c) else 1e10
 
     def value_and_grad(self, p):
         pf, n = self._full(p)
-        c, g = self._vg(pf)
+        c, g = self._vg(pf, self._nu_jax)
         c, g = float(c), np.asarray(g, dtype=float)[:n]
         if not np.isfinite(c) or not np.all(np.isfinite(g)):
             return 1e10, np.zeros_like(g)
@@ -359,15 +362,40 @@ class JaxCost:
 
     def residuals(self, p):
         """Residual groups as residuals_withS (incl. the penalty group): (list of arrays, owners=None)."""
-        return [np.asarray(r) for r in self._res(self._full(p)[0])]
+        return [np.asarray(r) for r in self._res(self._full(p)[0], self._nu_jax)]
 
     def residual_vector(self, p):
-        return np.asarray(self._res_vec(self._full(p)[0]))
+        return np.asarray(self._res_vec(self._full(p)[0], self._nu_jax))
 
     def residual_jacobian(self, p):
         """d residual_vector / d p, shape (n_residuals, len(p)), exact (forward mode)."""
         pf, n = self._full(p)
-        return np.asarray(self._jac(pf))[:, :n]
+        return np.asarray(self._jac(pf, self._nu_jax))[:, :n]
+
+    def set_concentration(self, ngs=None, maldi=None):
+        """Set the Dirichlet-multinomial concentration A of NGS and/or A_M of MALDI (None: unchanged); recomputes the
+        saturated values (numpy, once per value). The compiled functions take them as inputs: no recompilation."""
+        for kind, conc, k, dm in (("ngs", ngs, getattr(self, "ngs_k", None), self.ngs_dm),
+                                  ("maldi", maldi, getattr(self, "maldi_k", None), self.maldi_dm)):
+            if conc is None or dm is None or (kind == "ngs" and self.ngs_multinomial):
+                continue
+            conc = float(conc)
+            if self._nu.get(kind + "_A_value") == conc:
+                continue
+            sat = dm_saturated(k, dm[0], conc)
+            self._nu[kind + "_A"] = jnp.asarray(conc)
+            self._nu[kind + "_sat"] = tuple(jnp.asarray(s) for s in sat)
+            self._nu[kind + "_c"] = jnp.asarray(_dm_rate(dm[0], conc))
+            self._nu[kind + "_A_value"] = conc
+        self._nu_jax = {k: v for k, v in self._nu.items() if not k.endswith("_A_value")}
+
+    def concentration(self, kind):
+        """Current A ('ngs') or A_M ('maldi'), None if that data type has no Dirichlet-multinomial likelihood."""
+        return self._nu.get(kind + "_A_value")
+
+    def models(self, p):
+        """Model observables (NGS shares, MALDI shares, plate counts) at p, numpy."""
+        return [np.asarray(m) for m in self._models(self._full(p)[0])]
 
     def group_sizes(self):
         return ([int(m.sum()) for m in self.masks] + ([int(self.I_obs["mask"].sum())] if self.I_obs is not None else [])
@@ -381,6 +409,9 @@ def cost_withS_jax(param, calibr_setup, jac_spasity=None):
     """cost_withS evaluated with the JAX backend (same value up to the ODE solver accuracy; the JAX solve is
     more accurate). Used instead of cost_withS whenever the fits use backend='jax', so that the optimum and
     all profile points are computed with the same solver."""
+    if calibr_setup.get("conc_profiled"):   # profiles of a calibration with estimated A: A profiled out
+        from .least_squares_fit import cost_conc_profiled
+        return cost_conc_profiled(param, calibr_setup)
     return jax_cost_for(calibr_setup).cost(param)
 
 
@@ -415,8 +446,8 @@ def jax_cost_for(calibr_setup, **kwargs):
     kwargs = {**(calibr_setup.get("jax_options") or {}), **kwargs}
     s_x = calibr_setup.get("s_x")
     key = (id(calibr_setup), id(calibr_setup.get("aggregation_func")), calibr_setup.get("noise_model"),
-           _hashable(calibr_setup.get("maldi_n")), _hashable(calibr_setup.get("ngs_dm")),
-           _hashable(calibr_setup.get("maldi_dm")),
+           _hashable(calibr_setup.get("maldi_n")), _dm_key(calibr_setup.get("ngs_dm")),
+           _dm_key(calibr_setup.get("maldi_dm")),
            None if s_x is None else tuple(np.ravel(np.asarray(s_x, dtype=float))),
            calibr_setup.get("s_max_penalty"), tuple(map(tuple, calibr_setup["param_bnds"])),
            tuple(np.ravel(calibr_setup.get("lambda_tref", ()))), calibr_setup.get("k_structure"),
@@ -430,4 +461,22 @@ def jax_cost_for(calibr_setup, **kwargs):
     if key not in _CACHE:
         _CACHE.clear()
         _CACHE[key] = JaxCost(calibr_setup, **kwargs)
-    return _CACHE[key]
+    jc = _CACHE[key]
+    # the finite A of a Dirichlet-multinomial likelihood is not part of the key (it changes when A is estimated):
+    # take the current value from calibr_setup
+    jc.set_concentration(ngs=_dm_conc(calibr_setup.get("ngs_dm")), maldi=_dm_conc(calibr_setup.get("maldi_dm")))
+    return jc
+
+
+def _dm_conc(dm):
+    """Finite concentration A of a (N, A) setting, else None."""
+    if dm is None or not isinstance(dm, (tuple, list)) or len(dm) < 2 or dm[1] is None or np.isinf(float(dm[1])):
+        return None
+    return float(dm[1])
+
+
+def _dm_key(dm):
+    """Cache key of a (N, A) setting without the value of a finite A (A = inf, the multinomial limit, is kept)."""
+    if dm is None or not isinstance(dm, (tuple, list)) or len(dm) < 2:
+        return _hashable(dm)
+    return (_hashable(dm[0]), "inf" if dm[1] is not None and np.isinf(float(dm[1])) else "finite")

@@ -119,6 +119,20 @@ class GaussianNeg2LogLik:
             total += n * np.log(max(ssr, 1e-300) / n)
         return total
 
+    def ssr_weights(self, J_vect):
+        """Exact weights d cost / d SSR_k for the reweighted least-squares fit (least_squares_fit): n_k / SSR_k
+        (1 / scale factor), 0 for data types without data; None (numerical weights) if an SSR is 0 or not finite."""
+        w = []
+        for J, n in zip(J_vect, self.n_data):
+            ssr = float(np.nansum(np.asarray(J, dtype=float)))
+            if n == 0:
+                w.append(0.)
+            elif not np.isfinite(ssr) or ssr <= 0:
+                return None
+            else:
+                w.append(n / ssr)
+        return w
+
 
 class MultinomialMaldiNeg2LogLik(GaussianNeg2LogLik):
     """
@@ -147,6 +161,25 @@ class MultinomialMaldiNeg2LogLik(GaussianNeg2LogLik):
             ssr = np.nansum(J)
             total += ssr if dev else n * np.log(max(ssr, 1e-300) / n)
         return total
+
+    def ssr_weights(self, J_vect):
+        """Exact weights d cost / d SSR_k: 1 for the count data types (deviance), n_k / SSR_k for the others."""
+        w = GaussianNeg2LogLik.ssr_weights(self, J_vect)
+        if w is None:
+            # SSR 0 of a deviance type is harmless (weight 1); recompute per type
+            w = []
+            for J, n, dev in zip(J_vect, self.n_data, self.is_deviance):
+                ssr = float(np.nansum(np.asarray(J, dtype=float)))
+                if n == 0:
+                    w.append(0.)
+                elif dev:
+                    w.append(1.)
+                elif not np.isfinite(ssr) or ssr <= 0:
+                    return None
+                else:
+                    w.append(n / ssr)
+            return w
+        return [1. if dev and n > 0 else wk for wk, n, dev in zip(w, self.n_data, self.is_deviance)]
 
 
 def make_gaussian_neg2loglik(data_array, noise_model="absolute", maldi_n=None, ngs_dm=None, maldi_dm=None):
@@ -185,16 +218,45 @@ class ScaledCountNeg2LogLik(MultinomialMaldiNeg2LogLik):
     than the known-noise likelihood, chi2 thresholds only asymptotic (quasi-likelihood).
     """
 
+    fixed_scale = (False, False, False)   # per data type: scale fixed at 1 (default: all profiled)
+
+    def __init__(self, n_data, is_deviance=(False, True, False), fixed_scale=None):
+        """fixed_scale: per data type (order of n_data) True = no scale factor, the deviance enters as -2 log L
+        (scale 1, as in MultinomialMaldiNeg2LogLik), e.g. NGS Dirichlet-multinomial with A estimated by maximum
+        likelihood (a free scale factor would absorb the same overdispersion as A). Only for count data types."""
+        super().__init__(n_data, is_deviance)
+        self.fixed_scale = tuple(bool(v) for v in (fixed_scale or [False] * len(self.n_data)))
+        if len(self.fixed_scale) != len(self.n_data):
+            raise ValueError("fixed_scale: one value per data type of n_data")
+        if any(f and not d for f, d in zip(self.fixed_scale, self.is_deviance)):
+            raise ValueError("fixed_scale only for count data types (deviance residuals)")
+
     def __call__(self, J_vect):
         total = 0.
-        for J, n in zip(J_vect, self.n_data):
+        for J, n, fix in zip(J_vect, self.n_data, self.fixed_scale):
             if n == 0:
                 continue
             J = np.asarray(J, dtype=float)
             if np.any(np.isinf(J)):
                 return PENALTY
-            total += n * np.log(max(np.nansum(J), 1e-300) / n)
+            ssr = np.nansum(J)
+            total += ssr if fix else n * np.log(max(ssr, 1e-300) / n)
         return total
+
+    def ssr_weights(self, J_vect):
+        """Exact weights d cost / d SSR_k = n_k / SSR_k (1 / scale factor), 1 for data types with fixed scale."""
+        w = []
+        for J, n, fix in zip(J_vect, self.n_data, self.fixed_scale):
+            ssr = float(np.nansum(np.asarray(J, dtype=float)))
+            if n == 0:
+                w.append(0.)
+            elif fix:
+                w.append(1.)
+            elif not np.isfinite(ssr) or ssr <= 0:
+                return None
+            else:
+                w.append(n / ssr)
+        return w
 
     def scale_factors(self, J_vect):
         """Estimated scale factor SSR_k / n_k per data type (order of J_vect), None where there are no data."""
@@ -202,9 +264,11 @@ class ScaledCountNeg2LogLik(MultinomialMaldiNeg2LogLik):
                 for J, n in zip(J_vect, self.n_data)]
 
 
-def make_scaled_neg2loglik(data_array, noise_model="absolute", maldi_n=None, ngs_dm=None, maldi_dm=None):
+def make_scaled_neg2loglik(data_array, noise_model="absolute", maldi_n=None, ngs_dm=None, maldi_dm=None,
+                           fixed_scale=None):
     """ScaledCountNeg2LogLik from calibr_setup['data_array'], arguments as make_gaussian_neg2loglik (the count models
-    maldi_n / ngs_dm / maldi_dm define the deviance residuals; at least one of them must be set)."""
+    maldi_n / ngs_dm / maldi_dm define the deviance residuals; at least one of them must be set).
+    fixed_scale: data types [ngs, maldi, platecount] without a scale factor (see ScaledCountNeg2LogLik)."""
     from .cost_function import count_data_points_noise
     from .cost_function import count_setting_on
     maldi_counts = count_setting_on(maldi_n) or count_setting_on(maldi_dm)
@@ -212,7 +276,7 @@ def make_scaled_neg2loglik(data_array, noise_model="absolute", maldi_n=None, ngs
         raise ValueError("make_scaled_neg2loglik needs a count model (maldi_n, maldi_dm or ngs_dm); without one use "
                          "make_gaussian_neg2loglik, which already estimates one variance per data type")
     return ScaledCountNeg2LogLik(count_data_points_noise(data_array, noise_model, maldi_n, ngs_dm, maldi_dm),
-                                 is_deviance=(count_setting_on(ngs_dm), maldi_counts, False))
+                                 is_deviance=(count_setting_on(ngs_dm), maldi_counts, False), fixed_scale=fixed_scale)
 
 
 def scale_factors(param, calibr_setup):
@@ -253,6 +317,8 @@ class GeometricMeanNeg2LogLik(GaussianNeg2LogLik):
     with cost_sum_and_geometric_mean, Delta in -2 log L units (scale = 1). Compared with
     GaussianNeg2LogLik (weights n_k), data types with few points weigh more.
     """
+    ssr_weights = None   # weights computed numerically (least_squares_fit.aggregation_weights)
+
 
     def __init__(self, n_data):
         """Initialize the equal-weight likelihood with counts for each data type."""
@@ -283,6 +349,8 @@ class KnownNoiseNeg2LogLik(GaussianNeg2LogLik):
     (GaussianNeg2LogLik, GeometricMeanNeg2LogLik) diverge to -inf when the residuals go to 0, while
     this one gives the profiles that an experiment with noise level sigma would have.
     """
+    ssr_weights = None   # weights computed numerically (least_squares_fit.aggregation_weights)
+
 
     def __init__(self, n_data, sigma):
         super().__init__(n_data)
@@ -502,6 +570,9 @@ def _fit_others(cost_func, x_start, opt_idx, calibr_setup, jac_spasity, *, metho
             xj[opt_idx] = np.clip(x_start[opt_idx] + rng.normal(0., jitter_frac, size=len(opt_idx)) * (hi - lo), lo, hi)
             starts.append(xj)
         n_ls = getattr(evaluator, "n_jobs", 1) if evaluator is not None else 1
+        # calibration with estimated A (build_calibr_setup: conc_profiled): A step in every fit, as in the calibration
+        conc0 = ({k: float(calibr_setup[{"ngs": "ngs_dm", "maldi": "maldi_dm"}[k]][1])
+                  for k, on in calibr_setup["conc_fit"].items() if on} if calibr_setup.get("conc_profiled") else None)
         best_c, best_x, best_ok, nit = np.inf, x_start.copy(), False, 0
         for r, xs in enumerate(starts):
             c, x, ok, njev = least_squares_fit(cost_func, xs, opt_idx, calibr_setup,
@@ -512,7 +583,9 @@ def _fit_others(cost_func, x_start, opt_idx, calibr_setup, jac_spasity, *, metho
                                                solve_timeout=solve_timeout, backend=o.get("backend", "numpy"),
                                                label=(label or "fit") + (f" start {r + 1}/{len(starts)}"
                                                                          if len(starts) > 1 else ""),
-                                               print_every=print_every)
+                                               print_every=print_every, conc_start=conc0)
+            if conc0:   # the A-profiled cost of the result (the last A step may have come after the best point)
+                c = _safe_cost(cost_func, x, calibr_setup, jac_spasity, solve_timeout)
             nit += njev
             if c < best_c:
                 best_c, best_x, best_ok = c, x, ok

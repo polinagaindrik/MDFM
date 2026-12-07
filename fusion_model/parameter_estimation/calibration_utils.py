@@ -164,17 +164,26 @@ def build_calibr_setup(path, add_name, n_cl, n_media, define_setup, objective="n
     calibr_setup["noise_model"] = result.get("noise_model", "absolute")  # same noise model as the calibration
     print(f"Noise model of the calibration: {calibr_setup['noise_model']}")
     calibr_setup["maldi_n"] = result.get("maldi_n")  # same MALDI likelihood as the calibration
-    calibr_setup["ngs_dm"] = result.get("ngs_dm")  # same NGS likelihood as the calibration
+    calibr_setup["ngs_dm"] = result.get("ngs_dm")  # same NGS likelihood as the calibration (estimated A: its estimate)
+    calibr_setup["maldi_dm"] = result.get("maldi_dm")  # MALDI Dirichlet-multinomial (estimated A_M: its estimate)
+    if result.get("ngs_A_fitted") or result.get("maldi_A_fitted"):   # estimated A: profiled out in the profiles
+        calibr_setup["conc_fit"] = {"ngs": bool(result.get("ngs_A_fitted")), "maldi": bool(result.get("maldi_A_fitted"))}
+        calibr_setup["conc_profiled"] = True
+        print(f"Calibration estimated the concentration(s) {[k for k, on in calibr_setup['conc_fit'].items() if on]}: "
+              f"re-estimated at every profile point (A-profiled -2 log L)")
     if objective == "neg2logL":
         calibr_setup["aggregation_func"] = pl.make_gaussian_neg2loglik(calibr_setup["data_array"],
                                                                        calibr_setup["noise_model"],
                                                                        maldi_n=calibr_setup["maldi_n"],
-                                                                       ngs_dm=calibr_setup["ngs_dm"])
+                                                                       ngs_dm=calibr_setup["ngs_dm"],
+                                                                       maldi_dm=calibr_setup["maldi_dm"])
     elif objective == "scaled":
         calibr_setup["aggregation_func"] = pl.make_scaled_neg2loglik(calibr_setup["data_array"],
                                                                      calibr_setup["noise_model"],
                                                                      maldi_n=calibr_setup["maldi_n"],
-                                                                     ngs_dm=calibr_setup["ngs_dm"])
+                                                                     ngs_dm=calibr_setup["ngs_dm"],
+                                                                     maldi_dm=calibr_setup["maldi_dm"],
+                                                                     fixed_scale=result.get("fixed_scale"))
     elif objective == "geomean":
         calibr_setup["aggregation_func"] = pl.make_geomean_neg2loglik(calibr_setup["data_array"],
                                                                       calibr_setup["noise_model"])

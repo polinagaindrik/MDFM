@@ -753,6 +753,25 @@ class TotalCostFromResiduals:
             return self.agg(sq_groups)
         return apply_s_max_penalty(self.agg(sq_groups[:-1]), self.calibr_setup, float(np.sum(sq_groups[-1])))
 
+    def ssr_weights(self, sq_groups):
+        """Exact weights d cost / d SSR_k for the reweighted least-squares fit: those of aggregation_func for the data
+        groups, n_total x s_max_penalty for the penalty group (additive penalty of -2 log L objectives); None
+        (numerical weights) if aggregation_func has no exact weights or the penalty is multiplicative."""
+        fw = getattr(self.agg, 'ssr_weights', None)
+        if not callable(fw):
+            return None
+        data = sq_groups[:-1] if self.penalty else sq_groups
+        w = fw(data)
+        if w is None:
+            return None
+        w = list(w) + [0.] * (len(data) - len(w))
+        if self.penalty:
+            n_total = _n_total_points(self.agg)
+            if n_total is None:
+                return None
+            w.append(n_total * float(self.calibr_setup['s_max_penalty']))
+        return w
+
 
 def cost_withS_withdiffmu(param, calibr_setup, jac_spasity):
     """Evaluate the calibration cost with experiment-specific mu parameters and fitted media weights."""

@@ -235,6 +235,9 @@ class _LocalObjective:
         return c if np.isfinite(c) else 1e10
 
 
+last_concentration = None   # A of the last local_optimization with estimated A (conc_starts)
+
+
 def _history_header(n_param):
     """Header line of an optimization history CSV (columns as in optimization_history1.csv)."""
     return 'iteration,' + ''.join(f'p{i},' for i in range(n_param)) + 'cost\n'
@@ -295,7 +298,11 @@ class _StopCheck:
         if self.stop_file and os.path.exists(self.stop_file):
             return f'stop file {self.stop_file} found'
         if getattr(self, 'start_stop_file', None) and os.path.exists(self.start_stop_file):
-            return 'much slower than the finished starts (slow_factor)'
+            try:
+                reason = open(self.start_stop_file).read().strip()
+            except OSError:
+                reason = ''
+            return reason or 'much slower than the finished starts (slow_factor)'
         return None
 
 
@@ -335,15 +342,20 @@ def _local_run(task):
     if options.get('method') == 'least_squares':
         from .least_squares_fit import least_squares_fit
         x_start = objective.full(z0)
+        conc = (options.get('conc_starts') or [None] * (r + 1))[r]
+        conc_out = {}
         c, x, ok, njev = least_squares_fit(
             objective.cost_func, x_start, objective.free, objective.calibr_setup,
             residual_func=options.get('residual_func'), jac_spasity=objective.jac_spasity, n_jobs=grad_jobs,
             log_scale=options.get('log_scale', 'auto'), maxiter=options['maxiter'],
             max_outer=options.get('max_outer', 8), label=f'[start {r}]', print_every=print_every,
-            history=history, backend=backend, stop_check=stop_check, **(options.get('ls_tol') or {}))
-        print(f'  [start {r}] cost = {c:.10g}, Jacobians = {njev}, success = {ok} (least_squares)', flush=True)
+            history=history, backend=backend, stop_check=stop_check, conc_start=conc, conc_out=conc_out,
+            **(options.get('ls_tol') or {}))
+        conc_txt = ''.join(f', A {k} = {v:.6g}' for k, v in conc_out.items() if k != 'offset')
+        print(f'  [start {r}] cost = {c:.10g}, Jacobians = {njev}, success = {ok} (least_squares){conc_txt}', flush=True)
+        stopped[0] = stop_check() or ''   # stopped early (time limit, stop file, slow / hopeless): reason in the timing file
         _timing(njev, '', float(c), ok)
-        return r, np.array(x)[objective.free], float(c), bool(ok), list(history)
+        return r, np.array(x)[objective.free], float(c), bool(ok), list(history), conc_out or None
 
     def callback(intermediate_result):
         """Record the current full parameter vector and cost during a local run."""
@@ -419,7 +431,7 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
                        n_jobs=1, maxfun=None, method='L-BFGS-B', residual_func=None, log_scale='auto',
                        start_points=None, max_outer=8, fixed_values=None, backend='numpy',
                        checkpoint_func=None, max_minutes=None, stop_file='auto', n_agree=None, agree_rtol=1e-6,
-                       ls_tol=None, slow_factor=None):
+                       ls_tol=None, slow_factor=None, hopeless=None, conc_starts=None):
     """
     L-BFGS-B minimization of cost_func starting from param_init (e.g. the result of
     differential_evolution) to reach the exact local optimum.
@@ -433,6 +445,11 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
                   cost_func (default: known for fm.pest.cost_withS).
     ls_tol      : method='least_squares' only: tolerances passed to least_squares_fit, any of ftol, xtol, gtol,
                   outer_rtol. None: its defaults (ftol, gtol above are the L-BFGS-B ones).
+    conc_starts : estimated Dirichlet-multinomial concentrations (least_squares, backend jax; least_squares_fit
+                  conc_start): one dict {'ngs': A0, 'maldi': A_M0} per start (same order as the starts) or one dict for
+                  all. Default: calibr_setup['conc_fit'] = {'ngs': True, ...} estimates these from the current A of
+                  calibr_setup in every start. All costs are then the full -2 log L; the A of the best start is
+                  written into calibr_setup (and the setup given to this function) at the end.
     start_points: additional full start vectors (e.g. Latin hypercube points, see
                   multistart_optimization); start 0 is param_init, then the jittered starts.
     backend     : 'numpy' (finite-difference derivatives, as before) or 'jax' (exact gradient / Jacobian by
@@ -458,6 +475,17 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
                   only). None: the environment variable MDFM_SLOW_START_FACTOR (unset or 0: off). In the paper fits the
                   best start never needed more than 1.8 times the median number of Jacobians, while the slowest start
                   took 15 (4 species) to 28 (8 species) times the median time, so 5 stops only the tail.
+    hopeless    : (time_factor, rate_factor, cost_margin): stop a running start that is hopeless, i.e. all of
+                  - it runs longer than time_factor x the median duration of the finished starts,
+                  - its iteration rate (iterations per minute so far) is below rate_factor x the median rate of the
+                    finished starts (it is stuck in a region where every iteration is very expensive),
+                  - its current cost is more than cost_margin above the best finished start (a start that has not
+                    finished a single iteration has no cost yet: it is stopped after 2 x time_factor x the median);
+                  needs at least 3 starts and max(3, a third of them) finished (also the 5-start refinement), the
+                  live histories (<history_file>_start<r>.csv) and parallel starts. None: the environment variable
+                  MDFM_HOPELESS_START = 'time_factor,rate_factor,cost_margin' (unset or empty: off). Check on all
+                  40 C1/C2 fits (4 Dec 2026) with (2, 0.05, -): 165 starts stopped, none of them ended within 10 of
+                  the best cost (near-best starts had rates >= 0.07 x median); 17 % less core time (8 species: 26 %).
     n_agree     : stop the remaining starts as soon as n_agree finished starts reach the best cost within
                   agree_rtol (relative); the starts still running are dropped (their histories are in
                   <history_file>_start<r>.csv). None: wait for all starts.
@@ -489,8 +517,12 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
             cost_func = cost_withS_jax
         elif cost_func is cost_direct:
             cost_func = cost_direct_jax
+    setup_given = calibr_setup
     if fixed_values:
         calibr_setup = apply_fixed_values(calibr_setup, fixed_values)
+    if conc_starts is None and calibr_setup.get('conc_fit'):
+        from .least_squares_fit import _CONC_KEY
+        conc_starts = {k: float(calibr_setup[_CONC_KEY[k]][1]) for k, on in calibr_setup['conc_fit'].items() if on}
     bnds = calibr_setup['param_bnds']
     lo = np.array([b[0] for b in bnds], dtype=float)
     hi = np.array([b[1] for b in bnds], dtype=float)
@@ -500,6 +532,13 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
     objective = _LocalObjective(cost_func, param_init, free, calibr_setup, jac_spasity)
 
     cost_init = objective(param_init[free])
+    if conc_starts and not calibr_setup.get('conc_profiled'):   # full -2 log L at the start point, current A
+        from .jax_backend import jax_cost_for
+        from .least_squares_fit import dm_offset
+        kinds0 = [k for k, v in (conc_starts if isinstance(conc_starts, dict) else conc_starts[0]).items() if v is not None]
+        jc0 = jax_cost_for(calibr_setup)
+        conc_init = {k: jc0.concentration(k) for k in kinds0}   # A of cost_init (kept if no start improves on it)
+        cost_init += dm_offset(jc0, param_init, kinds0)
     print(f'Local optimization: start cost = {cost_init:.10g} ({len(free)} free parameters)', flush=True)
 
     starts = [param_init[free]]
@@ -513,9 +552,18 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
     if method == 'least_squares':
         options = {'method': 'least_squares', 'maxiter': maxiter, 'residual_func': residual_func,
                    'log_scale': log_scale, 'max_outer': max_outer, 'backend': backend, 'ls_tol': ls_tol}
+        if conc_starts:
+            if backend != 'jax':
+                raise ValueError('estimated A (conc_starts) needs backend jax')
+            options['conc_starts'] = (list(conc_starts) if not isinstance(conc_starts, dict)
+                                      else [dict(conc_starts)] * len(starts))
+            if len(options['conc_starts']) != len(starts):
+                raise ValueError(f"conc_starts: {len(options['conc_starts'])} entries for {len(starts)} starts")
         print(f'Local optimization method: least_squares (trust-region reflective, reweighted, '
               f'log_scale={log_scale})', flush=True)
     elif method == 'L-BFGS-B':
+        if conc_starts:
+            raise ValueError("estimated A (conc_starts) needs method 'least_squares'")
         if maxfun is None:
             maxfun = 2 * (len(free) + 1) * maxiter
         options = {'maxiter': maxiter, 'maxfun': maxfun, 'ftol': ftol, 'gtol': gtol, 'backend': backend}
@@ -536,8 +584,15 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
         os.remove(stop_file)  # left over from an earlier run
     if slow_factor is None:
         slow_factor = float(os.environ.get('MDFM_SLOW_START_FACTOR', 0) or 0)
+    if hopeless is None:
+        env = os.environ.get('MDFM_HOPELESS_START', '').strip()
+        hopeless = tuple(float(v) for v in env.split(',')) if env else None
+    if hopeless is not None and len(hopeless) != 3:
+        raise ValueError('hopeless must be (time_factor, rate_factor, cost_margin)')
+    if not history_file:
+        hopeless = None   # needs the live histories of the starts
     slow_dir = None
-    if slow_factor and len(starts) >= 6:
+    if (slow_factor and len(starts) >= 6) or (hopeless and len(starts) >= 3):
         import tempfile
         slow_dir = tempfile.mkdtemp(prefix='mdfm_starts_', dir=os.path.dirname(history_file) if history_file else None)
     timing_file = f'{base}_timing.csv' if history_file else None
@@ -567,6 +622,7 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
             results.append(res)
             r, z, c = res[0], res[1], res[2]
             finished_at[r] = time.time()
+            n_iter_of[r] = len(res[4])
             if c < best[0]:
                 best[:] = [c, r]
                 if checkpoint_func is not None:
@@ -579,15 +635,26 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
                     break
 
     n_proc = 1 if grad_jobs > 1 else min(n_jobs, len(tasks))
-    finished_at = {}   # start -> time its result arrived (slow_factor watcher)
+    finished_at = {}   # start -> time its result arrived (slow_factor / hopeless watcher)
+    n_iter_of = {}     # start -> number of iterations (history entries) of the finished start
     watcher_done = None
     if slow_dir and n_proc > 1:
         import threading
         watcher_done = threading.Event()
 
+        def _live_progress(r):
+            """(iterations so far, current cost) of a running start from its live history (None if unknown)."""
+            f = live(r)
+            try:
+                with open(f) as fh:
+                    lines = fh.read().strip().splitlines()
+                return (len(lines) - 1, float(lines[-1].rsplit(',', 1)[1])) if len(lines) > 1 else (0, None)
+            except (OSError, ValueError, TypeError, IndexError):
+                return None
+
         def _watch():
-            """Every 20 s: once enough starts have finished, stop the running ones that exceed slow_factor times the
-            median duration of the finished starts."""
+            """Every 20 s: stop the running starts that exceed slow_factor times the median duration of the finished
+            starts (once max(5, a third) have finished; >= 6 starts), and the hopeless ones (see hopeless)."""
             stopped = set()
             while not watcher_done.wait(20.):
                 t0 = {}
@@ -597,17 +664,52 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
                             t0[int(f[:-3])] = float(open(os.path.join(slow_dir, f)).read())
                         except (OSError, ValueError):
                             pass
-                done = [finished_at[r] - t0[r] for r in list(finished_at) if r in t0]
-                if len(done) < max(5, len(tasks) // 3):
-                    continue
-                limit = slow_factor * float(np.median(done))
+                fin = [r for r in list(finished_at) if r in t0]
+                done = [finished_at[r] - t0[r] for r in fin]
                 now = time.time()
-                for r, t in t0.items():
-                    if r not in finished_at and r not in stopped and now - t > limit:
-                        open(os.path.join(slow_dir, f'{r}.stop'), 'w').close()
+                running = [r for r in t0 if r not in finished_at and r not in stopped]
+                if slow_factor and len(tasks) >= 6 and len(done) >= max(5, len(tasks) // 3):
+                    limit = slow_factor * float(np.median(done))
+                    for r in running:
+                        if now - t0[r] > limit:
+                            reason = f'much slower than the finished starts (slow_factor {slow_factor:g})'
+                            with open(os.path.join(slow_dir, f'{r}.stop'), 'w') as fh:
+                                fh.write(reason)
+                            stopped.add(r)
+                            print(f'  [start {r}] running {(now - t0[r]) / 60.:.1f} min > {slow_factor:g} x median of '
+                                  f'the finished starts ({np.median(done) / 60.:.1f} min): stopped, best point kept',
+                                  flush=True)
+                if hopeless and len(done) >= max(3, len(tasks) // 3):
+                    k_time, k_rate, margin = hopeless
+                    med = float(np.median(done))
+                    rates = [n_iter_of[r] / max(finished_at[r] - t0[r], 1e-3) for r in fin if r in n_iter_of]
+                    if not rates:
+                        continue
+                    med_rate = float(np.median(rates))
+                    for r in running:
+                        if r in stopped or now - t0[r] <= k_time * med:
+                            continue
+                        prog = _live_progress(r)
+                        if prog is None:
+                            continue
+                        n_it, c_now = prog
+                        rate = n_it / (now - t0[r])
+                        if rate >= k_rate * med_rate:
+                            continue
+                        if c_now is None:   # not even one iteration done: stuck in its first Jacobian; be more patient
+                            if now - t0[r] <= 2. * k_time * med:
+                                continue
+                            reason = (f'hopeless: no iteration finished in {(now - t0[r]) / 60.:.1f} min '
+                                      f'(> {2. * k_time:g} x median start)')
+                        elif c_now - best[0] > margin:
+                            reason = (f'hopeless: {n_it} iterations in {(now - t0[r]) / 60.:.1f} min '
+                                      f'(rate {rate / med_rate:.3f} x median), cost {c_now:.6g} vs best {best[0]:.6g}')
+                        else:
+                            continue
+                        with open(os.path.join(slow_dir, f'{r}.stop'), 'w') as fh:
+                            fh.write(reason)
                         stopped.add(r)
-                        print(f'  [start {r}] running {(now - t) / 60.:.1f} min > {slow_factor:g} x median of the '
-                              f'finished starts ({np.median(done) / 60.:.1f} min): stopped, best point kept', flush=True)
+                        print(f'  [start {r}] {reason}: stopped, best point kept', flush=True)
         threading.Thread(target=_watch, daemon=True).start()
     if n_proc > 1:
         print(f'Running {len(tasks)} local optimizations in {n_proc} parallel processes', flush=True)
@@ -637,6 +739,7 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
             summary = {'wall_minutes': (time.time() - t_run0) / 60., 'n_starts': len(tasks),
                        'n_finished': len(results), 'n_processes': int(n_proc), 'n_free': int(len(free)),
                        'backend': backend, 'method': method, 'slow_factor': slow_factor,
+                       'hopeless': list(hopeless) if hopeless else None,
                        'n_stopped': int((st['stopped'].fillna('') != '').sum()),
                        'start_minutes_median': float(np.median(m)) if len(m) else None,
                        'start_minutes_max': float(m.max()) if len(m) else None,
@@ -670,17 +773,36 @@ def local_optimization(cost_func, param_init, calibr_setup, jac_spasity=None, ma
         print('Local optimization summary (sorted by cost):', flush=True)
         c_min = min(res[2] for res in results)
         tol = 1e-6 * max(1., abs(c_min))
-        for r, _, c, ok, _ in sorted(results, key=lambda res: res[2]):
-            print(f'  start {r}: cost = {c:.10g}, success = {ok}{"  <- best" if c - c_min <= tol else ""}', flush=True)
+        for res in sorted(results, key=lambda res: res[2]):
+            r, c, ok = res[0], res[2], res[3]
+            ctx = ''.join(f', A {k} = {v:.6g}' for k, v in (res[5] or {}).items() if k != 'offset') if len(res) > 5 else ''
+            print(f'  start {r}: cost = {c:.10g}, success = {ok}{ctx}{"  <- best" if c - c_min <= tol else ""}', flush=True)
         n_best = sum(res[2] - c_min <= tol for res in results)
         print(f'  {n_best} of {len(results)} starts reached the best cost '
               f'({"several starts agree" if n_best > 1 else "only one start: run more starts to be sure"})',
               flush=True)
 
-    r_best, z_best, c_best, _, history_best = min(results, key=lambda res: res[2])
+    res_best = min(results, key=lambda res: res[2])
+    r_best, z_best, c_best, history_best = res_best[0], res_best[1], res_best[2], res_best[4]
+    conc_best = res_best[5] if len(res_best) > 5 else None
     if history_file:
         _write_history(history_file, history_best)
 
+    if conc_starts:   # A of the returned point into the setup (also the one given, if fixed values made a copy)
+        from .least_squares_fit import _CONC_KEY
+        from .jax_backend import jax_cost_for
+        if c_best > cost_init:   # initial point kept: its A, the A of the setup at the start (the A of cost_init)
+            conc_best = dict(conc_init) if not calibr_setup.get('conc_profiled') else {}
+        for k, v in (conc_best or {}).items():
+            if k == 'offset':
+                continue
+            for s in {id(calibr_setup): calibr_setup, id(setup_given): setup_given}.values():
+                s[_CONC_KEY[k]] = (s[_CONC_KEY[k]][0], float(v))
+        jax_cost_for(calibr_setup)   # syncs A
+        global last_concentration
+        last_concentration = {k: float(v) for k, v in (conc_best or {}).items() if k != 'offset'}
+        print('Estimated concentration(s) of the result: ' + ', '.join(f'{k} A = {v:.6g}' for k, v in last_concentration.items()),
+              flush=True)
     if c_best > cost_init:
         print('Local optimization did not improve the cost; keeping the initial parameters.', flush=True)
         return param_init, cost_init
@@ -701,9 +823,20 @@ def multistart_optimization(cost_func, calibr_setup, n_starts=20, seed=0, extra_
     n_jobs       : processes; with n_jobs <= number of starts, the starts run in parallel
     Other keyword arguments go to local_optimization. Returns (param_opt, cost_opt).
     """
-    from .least_squares_fit import latin_hypercube_starts
+    from .least_squares_fit import latin_hypercube_starts, _CONC_KEY
     lhs = latin_hypercube_starts(calibr_setup['param_bnds'], n_starts, seed=seed, log_scale=log_scale)
     starts = [np.asarray(x, dtype=float) for x in (extra_starts or [])] + lhs
+    kinds = [k for k, on in (calibr_setup.get('conc_fit') or {}).items() if on]
+    if kinds and 'conc_starts' not in kwargs:
+        # estimated A: part of the multistart, start values Latin hypercube in log10 A over calibr_setup['conc_start_log10']
+        # (default 1 ... 5), its own stratification per concentration; the given extra starts use the current A
+        lo, hi = calibr_setup.get('conc_start_log10', (1., 5.))
+        rng = np.random.default_rng(seed + 7919)
+        draws = {k: 10. ** (lo + (hi - lo) * (rng.permutation(n_starts) + rng.random(n_starts)) / n_starts) for k in kinds}
+        kwargs['conc_starts'] = ([{k: float(calibr_setup[_CONC_KEY[k]][1]) for k in kinds}] * len(extra_starts or [])
+                                 + [{k: float(draws[k][i]) for k in kinds} for i in range(n_starts)])
+        print('Multistart: estimated ' + ', '.join(f'A {k}' for k in kinds) + f' start values Latin hypercube in '
+              f'log10 [{lo:g}, {hi:g}]', flush=True)
     print(f'Multistart: {len(starts)} starts ({len(extra_starts or [])} given, {n_starts} Latin hypercube), '
           f'local method {method}', flush=True)
     return local_optimization(cost_func, starts[0], calibr_setup, maxiter=maxiter, n_restarts=1, seed=seed,

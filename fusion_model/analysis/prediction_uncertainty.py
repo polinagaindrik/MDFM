@@ -143,6 +143,56 @@ def ensemble_from_fits(params, costs, cost_opt=None, param_opt=None, confidence_
     }
 
 
+def ensemble_from_fim(param_opt, calibr_setup, n_draws=300, seed=0, rcond=1e-10):
+    """
+    Parameter samples from the Fisher information at the estimate (local, linearised uncertainty; for runs without
+    profile likelihoods). Gauss-Newton approximation of the -2 log L objective of calibr_setup (JAX backend):
+        F = sum_k w_k J_k^T J_k,   w_k = d cost / d SSR_k  (1 for standardised residuals, n_k / SSR_k for a profiled
+                                                            variance or scale factor; TotalCostFromResiduals.ssr_weights)
+    J_k = Jacobian of residual group k. cov = F^-1 over the free parameters (lower < upper bound), eigenvalues below
+    rcond * max set to that floor; draws theta ~ N(param_opt, cov), clipped to the bounds. Estimated Dirichlet-multinomial
+    concentrations (A, A_M) are held at their values in calibr_setup.
+    Returns a dict like ensemble_from_fits: 'params' (n_draws, n_param), 'param_opt', 'cov', 'free', 'source': 'fim'.
+    Use with pointwise quantiles of the predictions (e.g. 2.5 / 97.5 %), not the envelope.
+    """
+    from ..parameter_estimation.jax_backend import jax_cost_for
+    from ..parameter_estimation.cost_function import TotalCostFromResiduals
+    p = np.asarray(param_opt, dtype=float)
+    jc = jax_cost_for(calibr_setup)
+    groups = jc.residuals(p)
+    sq = [float(np.sum(np.asarray(r) ** 2)) for r in groups]
+    w = TotalCostFromResiduals(calibr_setup).ssr_weights(sq)
+    if w is None:   # numerical d cost / d SSR_k
+        agg = TotalCostFromResiduals(calibr_setup)
+        c0, w = agg(sq), []
+        for k in range(len(sq)):
+            h = 1e-6 * max(sq[k], 1.)
+            s2 = list(sq)
+            s2[k] += h
+            w.append((agg(s2) - c0) / h)
+    J = jc.residual_jacobian(p)
+    sizes = [len(np.atleast_1d(r)) for r in groups]
+    if sum(sizes) != J.shape[0]:
+        raise ValueError(f'ensemble_from_fim: residual groups {sizes} do not match the Jacobian {J.shape}')
+    F = np.zeros((len(p), len(p)))
+    i0 = 0
+    for wk, nk in zip(w, sizes):
+        Jk = J[i0:i0 + nk]
+        F += float(wk) * Jk.T @ Jk
+        i0 += nk
+    bnds = np.asarray(calibr_setup['param_bnds'], dtype=float)
+    free = np.flatnonzero(bnds[:, 1] > bnds[:, 0])
+    Ff = F[np.ix_(free, free)]
+    ev, V = np.linalg.eigh(0.5 * (Ff + Ff.T))
+    ev = np.maximum(ev, rcond * max(float(ev.max()), 1e-300))
+    L = V * np.sqrt(1. / ev)                               # cov = L L^T
+    rng = np.random.default_rng(seed)
+    draws = np.tile(p, (n_draws, 1))
+    draws[:, free] += rng.standard_normal((n_draws, len(free))) @ L.T
+    draws = np.clip(draws, bnds[:, 0], bnds[:, 1])
+    return {'params': draws, 'param_opt': p, 'cov': (L @ L.T), 'free': free, 'source': 'fim', 'n_draws': n_draws}
+
+
 def ensemble_from_profile_csv(csv_path, confidence_level=0.95, dof=1, scale='auto', param_opt=None,
                               profile_indices=None, exps=None, with_S=None, max_members=None, seed=0,
                               reference='best'):

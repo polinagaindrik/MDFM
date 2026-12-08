@@ -71,12 +71,15 @@ def plot_filteringS2(dfs, opt_param, T_x, exps, path='', clrs=None):
         plt.close(fig)
     
 
-def plot_optimization_result(param_x0, calibr_setup, t_model, true_param=None, true_s_x=None, ensemble=None, **kwargs):
+def plot_optimization_result(param_x0, calibr_setup, t_model, true_param=None, true_s_x=None, ensemble=None,
+                             band_quantiles=None, **kwargs):
     """Plot model predictions against observations for a calibration result.
     true_param: [x0 (log10) | ODE] of the true model (in-silico data), same layout as param_x0, with media matrix
                 true_s_x: drawn dashed.
     ensemble  : list of (param [x0 | ODE], s_x) compatible with the data (e.g. fm.pred_unc.ensemble_from_profile_csv,
-                mapped to this layout): shaded band = envelope over the members and the fit."""
+                mapped to this layout): shaded band = envelope over the members and the fit.
+    band_quantiles: e.g. (0.025, 0.975): band = pointwise quantiles of the members instead of the envelope (for
+                parameter samples, fm.pred_unc.ensemble_from_fim)."""
     data = calibr_setup['dfs']
     exps = sorted(list(set([s.split('_')[0] for s in data[0].columns])))
     n_cl = np.shape(data[1])[0]
@@ -89,7 +92,7 @@ def plot_optimization_result(param_x0, calibr_setup, t_model, true_param=None, t
         members = None if ensemble is None else \
             [(np.asarray(p, dtype=float)[n0:], 10**np.asarray(p, dtype=float)[sl], sx) for p, sx in ensemble]
         plot_one_exp_model(exp, param_opt, 10**np.array(param_x0[sl]), calibr_setup, t_model, media=calibr_setup['media'],
-                           true=true, members=members, **kwargs)
+                           true=true, members=members, band_quantiles=band_quantiles, **kwargs)
 
 
 def plot_prediction_result(param, x0_dict, prediction_setup, t_model, **kwargs):
@@ -226,7 +229,7 @@ def save_legend_strip(bact_all, path, media=(), clrs=None, model_label='fitted m
 
 def plot_one_exp_model(exp, param_opt, L0, prediction_setup, t_model, media=[''], clrs=None, path='', add_name='',
                        relnoise=0.1, maldi_n=None, platecount_log10_sd=None, ngs_dm=None, time_label=r'Time, $t$',
-                       legend_outside=False, true=None, members=None):
+                       legend_outside=False, true=None, members=None, band_quantiles=None):
     """Plot one experiment's predicted bacterial counts and observation types
     (error bars: relnoise * data of plate counts, MALDI and NGS; maldi_n: MALDI as N identified colonies per plate,
     see plot_opt_res_maldi; platecount_log10_sd: plate count noise on log10 of the counts, see plot_opt_res_platecount;
@@ -268,7 +271,12 @@ def plot_one_exp_model(exp, param_opt, L0, prediction_setup, t_model, media=['']
     band = {}
     if members:
         curves = [observables(*m) for m in members] + [fit]
-        band = {k: (np.nanmin([c[k] for c in curves], axis=0), np.nanmax([c[k] for c in curves], axis=0)) for k in fit}
+        if band_quantiles is None:   # envelope (ensemble of parameter vectors compatible with the data)
+            band = {k: (np.nanmin([c[k] for c in curves], axis=0), np.nanmax([c[k] for c in curves], axis=0)) for k in fit}
+        else:                        # pointwise quantiles (parameter samples)
+            q0, q1 = band_quantiles
+            band = {k: (np.nanquantile([c[k] for c in curves], q0, axis=0),
+                        np.nanquantile([c[k] for c in curves], q1, axis=0)) for k in fit}
 
     #f_x = mdl.media_filtering(t_model, n_C, prediction_setup['s_x'], n_C0, const)
 
@@ -308,6 +316,8 @@ def plot_opt_res_ngs(df_ngs0, days_model, obs_model, exp, std=None, path='', add
         err = relnoise*o_meas if std is None else std
         if std is None and ngs_dm is not None:
             n_r, a = np.asarray(ngs_dm[0], dtype=float), float(ngs_dm[1])
+            if n_r.size > 1 and n_r.size != np.size(o_meas):   # read depth per sample of all experiments: median
+                n_r = float(np.nanmedian(n_r))                  # (error bars only)
             # Dirichlet-multinomial variance factor (N + A) / (N (1 + A)); A = inf (multinomial fit): 1 / N
             fac = 1. / n_r if np.isinf(a) else (n_r + a) / (n_r * (1 + a))
             err = np.sqrt(o_meas * (1 - o_meas) * fac)
